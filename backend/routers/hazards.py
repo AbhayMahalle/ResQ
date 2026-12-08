@@ -1,14 +1,22 @@
+from datetime import datetime, timezone
 import json
 import uuid
-from typing import Any, Dict, List
+from typing import List
 from fastapi import APIRouter, HTTPException
 from backend.db.database import get_db_connection
 from backend.graph.geometry_utils import parse_hazard_polygon
 from backend.graph.manager import graph_manager
 from backend.schemas.models import HazardCreate, HazardResponse
-from shapely.geometry import LineString
 
 router = APIRouter(prefix="/api/scenarios/{scenario_id}/hazards", tags=["Hazards"])
+
+
+def _count_affected_edges(network_id: str, poly) -> int:
+    """Count intersecting road edges using the cached Shapely STRtree index."""
+    edge_idx = graph_manager.get_edge_spatial_index(network_id)
+    if edge_idx.tree is None:
+        return 0
+    return int(len(edge_idx.tree.query(poly, predicate="intersects")))
 
 
 @router.get("", response_model=List[HazardResponse])
@@ -21,7 +29,6 @@ def list_hazards(scenario_id: str) -> List[HazardResponse]:
             raise HTTPException(status_code=404, detail="Scenario not found.")
 
         network_id = scen_row["network_id"]
-        base_g = graph_manager.get_base_graph(network_id)
 
         cur = conn.execute(
             """
@@ -36,14 +43,9 @@ def list_hazards(scenario_id: str) -> List[HazardResponse]:
         results = []
         for row in cur.fetchall():
             geom_dict = json.loads(row["geometry_json"])
-            # Count affected edges
             try:
                 poly = parse_hazard_polygon(geom_dict)
-                affected_count = 0
-                for _, _, _, data in base_g.edges(data=True, keys=True):
-                    g = data.get("geometry")
-                    if g is not None and isinstance(g, LineString) and poly.intersects(g):
-                        affected_count += 1
+                affected_count = _count_affected_edges(network_id, poly)
             except Exception:
                 affected_count = 0
 
@@ -77,7 +79,6 @@ def create_hazard(scenario_id: str, req: HazardCreate) -> HazardResponse:
             raise HTTPException(status_code=404, detail="Scenario not found.")
 
         network_id = scen_row["network_id"]
-        base_g = graph_manager.get_base_graph(network_id)
 
         # Validate geometry
         try:
@@ -85,20 +86,16 @@ def create_hazard(scenario_id: str, req: HazardCreate) -> HazardResponse:
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid hazard geometry: {str(e)}")
 
-        # Count intersecting edges
-        affected_count = 0
-        for _, _, _, data in base_g.edges(data=True, keys=True):
-            g = data.get("geometry")
-            if g is not None and isinstance(g, LineString) and poly.intersects(g):
-                affected_count += 1
+        affected_count = _count_affected_edges(network_id, poly)
 
         hazard_id = f"haz_{uuid.uuid4().hex[:10]}"
         geom_json_str = json.dumps(req.geometry)
+        created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
         conn.execute(
             """
-            INSERT INTO hazards (id, scenario_id, name, hazard_type, severity, impact_mode, risk_penalty, geometry_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO hazards (id, scenario_id, name, hazard_type, severity, impact_mode, risk_penalty, geometry_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 hazard_id,
@@ -109,6 +106,7 @@ def create_hazard(scenario_id: str, req: HazardCreate) -> HazardResponse:
                 req.impact_mode,
                 req.risk_penalty,
                 geom_json_str,
+                created_at,
             )
         )
 
@@ -127,7 +125,7 @@ def create_hazard(scenario_id: str, req: HazardCreate) -> HazardResponse:
         risk_penalty=req.risk_penalty,
         geometry=req.geometry,
         affected_edges_count=affected_count,
-        created_at="now",
+        created_at=created_at,
     )
 
 

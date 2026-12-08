@@ -38,7 +38,7 @@ export const RoadConditionModal: React.FC<RoadConditionModalProps> = ({
       way_id: road.way_id,
       scope,
       state,
-      closure_reason: state === 'OPEN' ? 'reopened' : reason,
+      closure_reason: state === 'OPEN' ? 'none' : reason,
       risk_penalty: state === 'HIGH_RISK' ? riskPenalty : 1.0,
       notes: road.name || undefined,
     } as any);

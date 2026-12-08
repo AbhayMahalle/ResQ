@@ -12,19 +12,32 @@ async def lifespan(app: FastAPI):
     # Initialize SQLite database schema on startup
     init_db()
 
-    # Pre-warm default network graph and street search index asynchronously
+    # Pre-warm default network graph, spatial indexes, and street/way indexes asynchronously
     def _warmup():
+        import logging
+        logger = logging.getLogger("res_q.startup")
         try:
             from backend.db.database import get_db_connection
             from backend.graph.manager import graph_manager
             with get_db_connection() as conn:
                 row = conn.execute("SELECT id FROM networks ORDER BY node_count DESC LIMIT 1").fetchone()
+                scen_row = None
                 if row:
-                    net_id = row["id"]
-                    graph_manager.get_base_graph(net_id)
-                    graph_manager.get_street_index(net_id)
-        except Exception:
-            pass
+                    scen_row = conn.execute(
+                        "SELECT id FROM scenarios WHERE network_id = ? ORDER BY is_active DESC, created_at ASC LIMIT 1",
+                        (row["id"],),
+                    ).fetchone()
+            if row:
+                net_id = row["id"]
+                graph_manager.get_base_graph(net_id)
+                graph_manager.get_node_spatial_index(net_id)
+                graph_manager.get_street_index(net_id)
+                graph_manager.get_way_index(net_id)
+                graph_manager.get_edge_spatial_index(net_id)
+                if scen_row:
+                    graph_manager.get_effective_view(net_id, scen_row["id"])
+        except Exception as exc:
+            logger.warning("Startup warmup failed: %s", exc)
 
     import threading
     threading.Thread(target=_warmup, daemon=True).start()

@@ -829,7 +829,7 @@ export const ContextPanels: React.FC<ContextPanelsProps> = ({
                     </svg>
                     Reset Overrides
                   </button>
-                  {scenarios.length > 1 && (
+                  {scenarios.length > 1 && activeScenario.name !== 'Baseline' && (
                     <button
                       type="button"
                       className="scenario-chip-btn red"
@@ -1132,11 +1132,10 @@ export const ContextPanels: React.FC<ContextPanelsProps> = ({
                         <span className="hazard-type-tag">{h.hazard_type}</span>
                         <span className="hazard-impact-tag">{h.impact_mode}</span>
                       </div>
-                      {h.geometry?.radius_m && (
-                        <div className="hazard-radius-text">
-                          Radius: {h.geometry.radius_m}m • {h.affected_edges_count} road segments affected
-                        </div>
-                      )}
+                      <div className="hazard-radius-text">
+                        {h.geometry?.radius_m ? `Radius: ${h.geometry.radius_m}m • ` : ''}
+                        {h.affected_edges_count} road segments affected
+                      </div>
                     </div>
                     <button
                       type="button"

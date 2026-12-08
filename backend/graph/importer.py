@@ -1,5 +1,6 @@
 import os
 import json
+import pickle
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 import networkx as nx
@@ -184,9 +185,14 @@ def import_osm_road_network(
     # Enrich with speeds, travel times, and exact geometries
     G = enrich_graph_attributes(G)
 
-    # Save to disk cache
+    # Save to disk cache (GraphML + fast pickle)
     file_path = os.path.join(get_graphs_dir(), f"{network_id}.graphml")
     ox.save_graphml(G, file_path)
+    try:
+        with open(file_path.replace(".graphml", ".pickle"), "wb") as f:
+            pickle.dump(G, f, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
 
     calc_bbox = compute_graph_bbox(G)
 

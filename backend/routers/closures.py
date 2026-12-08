@@ -13,15 +13,6 @@ router = APIRouter(prefix="/api/scenarios/{scenario_id}/closures", tags=["Road C
 def list_closures(scenario_id: str) -> List[RoadOverrideResponse]:
     """List all active road overrides/closures in a scenario with road names."""
     with get_db_connection() as conn:
-        cur_scen = conn.execute("SELECT network_id FROM scenarios WHERE id = ?", (scenario_id,))
-        scen_row = cur_scen.fetchone()
-        base_g = None
-        if scen_row:
-            try:
-                base_g = graph_manager.get_base_graph(scen_row["network_id"])
-            except Exception:
-                base_g = None
-
         cur = conn.execute(
             """
             SELECT id, scenario_id, edge_u, edge_v, edge_key, way_id, state, closure_reason, risk_penalty, notes, created_at
@@ -31,8 +22,18 @@ def list_closures(scenario_id: str) -> List[RoadOverrideResponse]:
             """,
             (scenario_id,)
         )
+        rows = cur.fetchall()
+        base_g = None
+        if rows and any((not r["notes"] or r["notes"] in {"nan", "undefined"}) for r in rows):
+            scen_row = conn.execute("SELECT network_id FROM scenarios WHERE id = ?", (scenario_id,)).fetchone()
+            if scen_row:
+                try:
+                    base_g = graph_manager.get_base_graph(scen_row["network_id"])
+                except Exception:
+                    base_g = None
+
         results = []
-        for row in cur.fetchall():
+        for row in rows:
             road_name = row["notes"]
             if (not road_name or road_name in {"nan", "undefined"}) and base_g:
                 u, v, k = row["edge_u"], row["edge_v"], row["edge_key"]
@@ -88,16 +89,9 @@ def apply_road_closure(scenario_id: str, req: RoadOverrideCreate) -> List[RoadOv
                     target_edges.append((req.edge_v, req.edge_u, r_key))
 
         elif req.scope == "entire_way" and req.way_id:
-            # Match all edges sharing this way_id
-            for u, v, k, data in base_g.edges(data=True, keys=True):
-                osmid = data.get("osmid")
-                match = False
-                if isinstance(osmid, list) and req.way_id in osmid:
-                    match = True
-                elif osmid == req.way_id:
-                    match = True
-                if match:
-                    target_edges.append((u, v, k))
+            # Instant lookup of all edges sharing this way_id via cached index
+            way_idx = graph_manager.get_way_index(network_id)
+            target_edges.extend(way_idx.get(int(req.way_id), []))
 
         if not target_edges:
             target_edges.append((req.edge_u, req.edge_v, req.edge_key))

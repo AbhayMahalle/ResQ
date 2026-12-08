@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceCoordinates, ManeuverInstruction, RouteResponse } from '../types';
 
 interface NavigationHudProps {
@@ -49,24 +49,34 @@ export const NavigationHud: React.FC<NavigationHudProps> = ({
   const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [offRouteAlert, setOffRouteAlert] = useState<boolean>(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const lastOffRouteRecalcRef = useRef<number>(0);
+  const lastRouteRef = useRef<RouteResponse | null>(null);
 
   const instructions: ManeuverInstruction[] = useMemo(() => {
     return route?.instructions && route.instructions.length > 0 ? route.instructions : [];
   }, [route]);
 
-  // Reset active step when route changes
+  // Keep ETA clock updated once every 15s during active navigation
   useEffect(() => {
-    setActiveStepIndex(0);
-    setOffRouteAlert(false);
-  }, [route]);
+    if (!isNavigating) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 15000);
+    return () => window.clearInterval(id);
+  }, [isNavigating]);
 
   // Monitor device location relative to active maneuvers and polyline
   useEffect(() => {
+    if (lastRouteRef.current !== route) {
+      lastRouteRef.current = route;
+      setActiveStepIndex(0);
+      setOffRouteAlert(false);
+    }
+
     if (!isNavigating || isPaused || !currentCoords || !route) return;
 
     const userPt: [number, number] = [currentCoords.longitude, currentCoords.latitude];
 
-    // 1. Advance to next maneuver if close to current maneuver point (< 30m)
+    // 1. Advance to next maneuver if close to upcoming maneuver point (< 30m)
     if (activeStepIndex < instructions.length - 1) {
       const nextManeuver = instructions[activeStepIndex + 1];
       if (nextManeuver && nextManeuver.point) {
@@ -82,17 +92,17 @@ export const NavigationHud: React.FC<NavigationHudProps> = ({
       }
     }
 
-    // 2. Off-route detection: check distance from user to route polyline
+    // 2. Off-route detection: check distance from user to route polyline with 5s cooldown
     const polyline = route.geometry?.coordinates;
     if (polyline && polyline.length > 1) {
       const distFromRoute = minDistanceToPolylineMeters(userPt, polyline);
       if (distFromRoute > 50) {
         setOffRouteAlert(true);
-        // Debounce recalculation request
-        const timer = setTimeout(() => {
+        const now = Date.now();
+        if (now - lastOffRouteRecalcRef.current >= 5000) {
+          lastOffRouteRecalcRef.current = now;
           onRecalculateRoute();
-        }, 1200);
-        return () => clearTimeout(timer);
+        }
       } else {
         setOffRouteAlert(false);
       }
@@ -138,7 +148,7 @@ export const NavigationHud: React.FC<NavigationHudProps> = ({
   };
 
   // Calculate ETA clock time
-  const etaDate = new Date(Date.now() + remainingDurationS * 1000);
+  const etaDate = new Date(nowMs + remainingDurationS * 1000);
   const etaString = etaDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
   // Maneuver Turn Icons

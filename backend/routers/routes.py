@@ -39,6 +39,7 @@ def snap_point(network_id: str, lon: float, lat: float, scenario_id: str = None,
     """Snap a coordinate to the nearest accessible road node."""
     try:
         base_g = graph_manager.get_base_graph(network_id)
+        node_idx = graph_manager.get_node_spatial_index(network_id)
         view = graph_manager.get_effective_view(network_id, scenario_id)
         snapped = snap_coordinate_to_accessible_node(
             base_g,
@@ -47,6 +48,7 @@ def snap_point(network_id: str, lon: float, lat: float, scenario_id: str = None,
             max_snap_distance_m=max_dist_m,
             is_node_unavailable_fn=view.is_node_unavailable,
             is_edge_blocked_fn=view.is_edge_blocked,
+            node_index=node_idx,
         )
         return SnappedPoint(**snapped)
     except Exception as e:
@@ -61,6 +63,7 @@ def calculate_route(req: RouteRequest) -> RouteResponse:
     """
     try:
         base_g = graph_manager.get_base_graph(req.network_id)
+        node_idx = graph_manager.get_node_spatial_index(req.network_id)
         view = graph_manager.get_effective_view(req.network_id, req.scenario_id)
 
         # Snap start coordinate
@@ -71,6 +74,7 @@ def calculate_route(req: RouteRequest) -> RouteResponse:
             max_snap_distance_m=req.max_snap_distance_m,
             is_node_unavailable_fn=view.is_node_unavailable,
             is_edge_blocked_fn=view.is_edge_blocked,
+            node_index=node_idx,
         )
 
         # Snap destination coordinate
@@ -81,6 +85,7 @@ def calculate_route(req: RouteRequest) -> RouteResponse:
             max_snap_distance_m=req.max_snap_distance_m,
             is_node_unavailable_fn=view.is_node_unavailable,
             is_edge_blocked_fn=view.is_edge_blocked,
+            node_index=node_idx,
         )
 
         snapped_start_model = SnappedPoint(**snap_start)
@@ -120,6 +125,7 @@ def calculate_route(req: RouteRequest) -> RouteResponse:
             is_edge_blocked_fn=view.is_edge_blocked,
             is_node_unavailable_fn=view.is_node_unavailable,
             get_edge_penalty_fn=view.get_edge_penalty,
+            get_edge_state_fn=view.get_edge_state,
         )
 
         res_dict = routing_res.to_dict()
@@ -138,6 +144,22 @@ def compare_routes(req: RouteRequest) -> RouteComparisonResponse:
     distance difference, travel time increase, percentage increase, and validity.
     """
     try:
+        # Fast path: if scenario has no overrides or hazards, baseline and scenario routes are identical
+        view = graph_manager.get_effective_view(req.network_id, req.scenario_id)
+        if not view.edge_overrides and not view.unavailable_nodes and not view.active_hazards:
+            scenario_res = calculate_route(req)
+            valid = scenario_res.status == "success"
+            return RouteComparisonResponse(
+                baseline_route=scenario_res,
+                scenario_route=scenario_res,
+                is_rerouted=False,
+                original_route_valid=valid,
+                distance_difference_m=0.0,
+                percentage_increase=0.0,
+                travel_time_difference_s=0.0 if scenario_res.total_travel_time_s is not None else None,
+                summary="Route is unaffected by active scenario closures." if valid else "Neither baseline nor scenario route could be established.",
+            )
+
         # Calculate baseline route (no scenario overrides)
         base_req = RouteRequest(
             network_id=req.network_id,

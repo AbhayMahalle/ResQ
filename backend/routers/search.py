@@ -1,6 +1,9 @@
+from collections import OrderedDict
 import json
 import logging
 import math
+import threading
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -11,6 +14,11 @@ from backend.graph.manager import graph_manager
 logger = logging.getLogger("res_q.search")
 
 router = APIRouter(prefix="/api/search", tags=["Search & Geocoding"])
+
+_PHOTON_CACHE_LOCK = threading.Lock()
+_PHOTON_CACHE: "OrderedDict[Tuple[str, Optional[str]], Tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
+_PHOTON_CACHE_MAX = 256
+_PHOTON_CACHE_TTL_S = 300.0
 
 
 def calculate_haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -42,7 +50,7 @@ def search_places(
     results: List[Dict[str, Any]] = []
     seen_names = set()
 
-    # Determine network bounding box and center coordinates
+    # Determine network bounding box and search local Emergency Facilities in a single SQLite session
     net_bbox = None
     with get_db_connection() as conn:
         if network_id:
@@ -55,17 +63,16 @@ def search_places(
             except Exception:
                 net_bbox = None
 
-    center_lat = (net_bbox[1] + net_bbox[3]) / 2.0 if (net_bbox and len(net_bbox) == 4) else 18.5204
-    center_lon = (net_bbox[0] + net_bbox[2]) / 2.0 if (net_bbox and len(net_bbox) == 4) else 73.8567
-    eff_lat = lat if lat is not None else center_lat
-    eff_lon = lon if lon is not None else center_lon
+        center_lat = (net_bbox[1] + net_bbox[3]) / 2.0 if (net_bbox and len(net_bbox) == 4) else 18.5204
+        center_lon = (net_bbox[0] + net_bbox[2]) / 2.0 if (net_bbox and len(net_bbox) == 4) else 73.8567
+        eff_lat = lat if lat is not None else center_lat
+        eff_lon = lon if lon is not None else center_lon
 
-    # 1. Search local Emergency Facilities in SQLite
-    with get_db_connection() as conn:
+        # 1. Search local Emergency Facilities in SQLite
         db_query = """
         SELECT id, name, category, subcategory, lat, lon, address
         FROM emergency_facilities
-        WHERE lower(name) LIKE ? OR lower(category) LIKE ? OR (address IS NOT NULL AND lower(address) LIKE ?)
+        WHERE (lower(name) LIKE ? OR lower(category) LIKE ? OR (address IS NOT NULL AND lower(address) LIKE ?))
         """
         params: List[Any] = [f"%{clean_q}%", f"%{clean_q}%", f"%{clean_q}%"]
         if network_id:
@@ -128,28 +135,47 @@ def search_places(
         except Exception as e:
             logger.debug(f"Street search error: {e}")
 
-    # 3. Fallback / Complement with OpenStreetMap Photon Autocomplete Geocoder
+    # 3. Fallback / Complement with OpenStreetMap Photon Autocomplete Geocoder (cached)
     # Photon is strictly bounded to the active coverage area (Pune & PCMC) so external places never pollute results
     if len(results) < 8 and len(clean_q) >= 2:
         try:
-            photon_params: Dict[str, Any] = {
-                "q": clean_q,
-                "limit": 10,
-                "lat": eff_lat,
-                "lon": eff_lon,
-            }
+            bbox_str = None
             if net_bbox and len(net_bbox) == 4:
-                # Add 0.08 degree buffer around Pune & PCMC network
-                photon_params["bbox"] = f"{net_bbox[0] - 0.08:.4f},{net_bbox[1] - 0.08:.4f},{net_bbox[2] + 0.08:.4f},{net_bbox[3] + 0.08:.4f}"
+                bbox_str = f"{net_bbox[0] - 0.08:.4f},{net_bbox[1] - 0.08:.4f},{net_bbox[2] + 0.08:.4f},{net_bbox[3] + 0.08:.4f}"
 
-            url = f"https://photon.komoot.io/api/?{urllib.parse.urlencode(photon_params)}"
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "ResQ-Disaster-App/1.0 (Autocomplete Geocoding)"},
-            )
-            with urllib.request.urlopen(req, timeout=1.8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                for feat in data.get("features", []):
+            cache_key = (clean_q, bbox_str)
+            features = None
+            now = time.monotonic()
+            with _PHOTON_CACHE_LOCK:
+                cached = _PHOTON_CACHE.get(cache_key)
+                if cached and (now - cached[0]) < _PHOTON_CACHE_TTL_S:
+                    _PHOTON_CACHE.move_to_end(cache_key)
+                    features = cached[1]
+
+            if features is None:
+                photon_params: Dict[str, Any] = {
+                    "q": clean_q,
+                    "limit": 10,
+                    "lat": eff_lat,
+                    "lon": eff_lon,
+                }
+                if bbox_str:
+                    photon_params["bbox"] = bbox_str
+
+                url = f"https://photon.komoot.io/api/?{urllib.parse.urlencode(photon_params)}"
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "ResQ-Disaster-App/1.0 (Autocomplete Geocoding)"},
+                )
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    features = data.get("features", [])
+                with _PHOTON_CACHE_LOCK:
+                    _PHOTON_CACHE[cache_key] = (now, features)
+                    if len(_PHOTON_CACHE) > _PHOTON_CACHE_MAX:
+                        _PHOTON_CACHE.popitem(last=False)
+
+            for feat in features:
                     props = feat.get("properties", {})
                     p_name = props.get("name")
                     if not p_name or p_name.lower() in seen_names:

@@ -147,6 +147,7 @@ def reconstruct_path(
     parent_map: Dict[int, Tuple[int, int, Dict[str, Any]]],
     start_node: int,
     target_node: int,
+    get_edge_state_fn: Optional[Callable[[int, int, int], Tuple[str, Optional[str]]]] = None,
 ) -> Tuple[List[int], List[Dict[str, Any]], Dict[str, Any], float, float]:
     """
     Reconstruct ordered nodes, edge details, exact LineString geometry,
@@ -162,6 +163,11 @@ def reconstruct_path(
             break
         u, k, data = parent_map[curr]
         path_nodes.append(u)
+        if get_edge_state_fn is not None:
+            edge_state, closure_reason = get_edge_state_fn(u, curr, k)
+        else:
+            edge_state = data.get("state", "OPEN")
+            closure_reason = data.get("closure_reason")
         edges_info.append({
             "u": u,
             "v": curr,
@@ -172,8 +178,8 @@ def reconstruct_path(
             "length_m": round(float(data.get("length", 0.0)), 2),
             "travel_time_s": round(compute_realistic_travel_time(data), 1),
             "oneway": bool(data.get("oneway", False)),
-            "state": data.get("state", "OPEN"),
-            "closure_reason": data.get("closure_reason"),
+            "state": edge_state,
+            "closure_reason": closure_reason,
         })
         curr = u
 
@@ -223,6 +229,7 @@ def route_bfs(
     target_node: int,
     is_edge_blocked_fn: Callable[[int, int, int], bool],
     is_node_unavailable_fn: Callable[[int], bool],
+    get_edge_state_fn: Optional[Callable[[int, int, int], Tuple[str, Optional[str]]]] = None,
 ) -> RoutingResult:
     """
     Breadth-First Search (BFS): unweighted shortest path by edge count.
@@ -244,7 +251,7 @@ def route_bfs(
         visited_count += 1
 
         if u == target_node:
-            nodes, edges, geom, dist, t_time = reconstruct_path(G, parent_map, start_node, target_node)
+            nodes, edges, geom, dist, t_time = reconstruct_path(G, parent_map, start_node, target_node, get_edge_state_fn)
             return RoutingResult(
                 "success", "Route found successfully via BFS.", "bfs", "unweighted",
                 dist, t_time, visited_count, (time.perf_counter() - t0) * 1000,
@@ -280,6 +287,7 @@ def route_dijkstra(
     is_edge_blocked_fn: Callable[[int, int, int], bool],
     is_node_unavailable_fn: Callable[[int], bool],
     get_edge_penalty_fn: Callable[[int, int, int], Tuple[float, bool]],
+    get_edge_state_fn: Optional[Callable[[int, int, int], Tuple[str, Optional[str]]]] = None,
 ) -> RoutingResult:
     """
     Dijkstra's Algorithm: minimum non-negative weighted cost.
@@ -305,7 +313,7 @@ def route_dijkstra(
 
         visited_count += 1
         if u == target_node:
-            nodes, edges, geom, dist, t_time = reconstruct_path(G, parent_map, start_node, target_node)
+            nodes, edges, geom, dist, t_time = reconstruct_path(G, parent_map, start_node, target_node, get_edge_state_fn)
             return RoutingResult(
                 "success", f"Optimal route found via Dijkstra ({optimization}).", "dijkstra", optimization,
                 dist, t_time, visited_count, (time.perf_counter() - t0) * 1000,
@@ -348,6 +356,7 @@ def route_astar(
     is_edge_blocked_fn: Callable[[int, int, int], bool],
     is_node_unavailable_fn: Callable[[int], bool],
     get_edge_penalty_fn: Callable[[int, int, int], Tuple[float, bool]],
+    get_edge_state_fn: Optional[Callable[[int, int, int], Tuple[str, Optional[str]]]] = None,
 ) -> RoutingResult:
     """
     A* Algorithm: optimal point-to-point routing with an admissible heuristic.
@@ -388,7 +397,7 @@ def route_astar(
 
         visited_count += 1
         if u == target_node:
-            nodes, edges, geom, dist, t_time = reconstruct_path(G, parent_map, start_node, target_node)
+            nodes, edges, geom, dist, t_time = reconstruct_path(G, parent_map, start_node, target_node, get_edge_state_fn)
             return RoutingResult(
                 "success", f"Optimal route found via A* ({optimization}).", "astar", optimization,
                 dist, t_time, visited_count, (time.perf_counter() - t0) * 1000,
@@ -433,6 +442,7 @@ def execute_routing(
     is_edge_blocked_fn: Optional[Callable[[int, int, int], bool]] = None,
     is_node_unavailable_fn: Optional[Callable[[int], bool]] = None,
     get_edge_penalty_fn: Optional[Callable[[int, int, int], Tuple[float, bool]]] = None,
+    get_edge_state_fn: Optional[Callable[[int, int, int], Tuple[str, Optional[str]]]] = None,
 ) -> RoutingResult:
     """
     Shared entrypoint for routing algorithms with uniform interface.
@@ -452,11 +462,11 @@ def execute_routing(
     if algo == "dfs":
         raise ValueError("Algorithm 'dfs' has been removed from ResQ. Supported algorithms: dijkstra, astar, bfs")
     elif algo == "bfs":
-        return route_bfs(G, start_node, target_node, is_edge_blocked_fn, is_node_unavailable_fn)
+        return route_bfs(G, start_node, target_node, is_edge_blocked_fn, is_node_unavailable_fn, get_edge_state_fn)
     elif algo == "astar":
-        return route_astar(G, start_node, target_node, opt, is_edge_blocked_fn, is_node_unavailable_fn, get_edge_penalty_fn)
+        return route_astar(G, start_node, target_node, opt, is_edge_blocked_fn, is_node_unavailable_fn, get_edge_penalty_fn, get_edge_state_fn)
     elif algo == "dijkstra":
-        return route_dijkstra(G, start_node, target_node, opt, is_edge_blocked_fn, is_node_unavailable_fn, get_edge_penalty_fn)
+        return route_dijkstra(G, start_node, target_node, opt, is_edge_blocked_fn, is_node_unavailable_fn, get_edge_penalty_fn, get_edge_state_fn)
     else:
         raise ValueError(f"Unknown routing algorithm '{algorithm}'. Supported algorithms: dijkstra, astar, bfs")
 

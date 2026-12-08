@@ -16,6 +16,9 @@ def get_db_connection() -> Generator[sqlite3.Connection, None, None]:
     conn = sqlite3.connect(get_db_path(), timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -64000;")
     try:
         yield conn
         conn.commit()
@@ -30,6 +33,7 @@ def init_db() -> None:
     """Initialize database tables with schema and indices."""
     os.makedirs(os.path.dirname(get_db_path()), exist_ok=True)
     with get_db_connection() as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS networks (
             id TEXT PRIMARY KEY,
@@ -113,9 +117,11 @@ def init_db() -> None:
 
         CREATE INDEX IF NOT EXISTS idx_scenarios_network ON scenarios(network_id);
         CREATE INDEX IF NOT EXISTS idx_road_overrides_scenario ON road_overrides(scenario_id);
+        CREATE INDEX IF NOT EXISTS idx_road_overrides_scenario_state ON road_overrides(scenario_id, state);
         CREATE INDEX IF NOT EXISTS idx_node_overrides_scenario ON node_overrides(scenario_id);
         CREATE INDEX IF NOT EXISTS idx_hazards_scenario ON hazards(scenario_id);
         CREATE INDEX IF NOT EXISTS idx_facilities_network ON emergency_facilities(network_id);
         CREATE INDEX IF NOT EXISTS idx_facilities_category ON emergency_facilities(category);
+        CREATE INDEX IF NOT EXISTS idx_facilities_network_category ON emergency_facilities(network_id, category);
         """)
 

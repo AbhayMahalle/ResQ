@@ -56,6 +56,15 @@ interface InteractiveMapProps {
   hazardPreviewCircle?: { center: [number, number]; radius_m: number } | null;
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function calculateBearing(lon1: number, lat1: number, lon2: number, lat2: number): number {
   const phi1 = (lat1 * Math.PI) / 180;
   const phi2 = (lat2 * Math.PI) / 180;
@@ -163,6 +172,11 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
   const onCenterChangeRef = useRef(onCenterChange);
   const onSelectFacilityRef = useRef(onSelectFacility);
   const showCoveredRoadsRef = useRef<boolean>(showCoveredRoads);
+  const clickActionRef = useRef<ClickAction>(clickAction);
+
+  useEffect(() => {
+    clickActionRef.current = clickAction;
+  }, [clickAction]);
 
   useEffect(() => {
     showCoveredRoadsRef.current = showCoveredRoads;
@@ -519,8 +533,10 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     if (!map) return;
 
     const canvas = map.getCanvas();
+    let rafId: number | null = null;
+    let pendingEvent: MapMouseEvent | null = null;
 
-    const handleMouseMove = (e: MapMouseEvent) => {
+    const processMouseMove = (e: MapMouseEvent) => {
       if (clickAction === 'set_start' || clickAction === 'set_dest' || clickAction === 'add_hazard') {
         canvas.style.cursor = 'crosshair';
         if (roadTooltipRef.current) {
@@ -567,13 +583,15 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         const rawName = props.name;
         const hasValidName =
           rawName && rawName !== 'Unnamed Road' && rawName !== 'nan' && rawName !== 'undefined';
-        const roadName = hasValidName
-          ? rawName
-          : props.road_tier === 'minor'
-          ? 'Small Local Route'
-          : props.road_tier === 'residential'
-          ? 'Residential Street'
-          : 'Connecting Street';
+        const roadName = escapeHtml(
+          hasValidName
+            ? rawName
+            : props.road_tier === 'minor'
+            ? 'Small Local Route'
+            : props.road_tier === 'residential'
+            ? 'Residential Street'
+            : 'Connecting Street'
+        );
 
         const tierBadge =
           props.road_tier === 'minor'
@@ -633,7 +651,25 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
       }
     };
 
+    const handleMouseMove = (e: MapMouseEvent) => {
+      pendingEvent = e;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (pendingEvent) {
+          const ev = pendingEvent;
+          pendingEvent = null;
+          processMouseMove(ev);
+        }
+      });
+    };
+
     const handleMouseLeave = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingEvent = null;
       canvas.style.cursor = '';
       if (roadTooltipRef.current) {
         roadTooltipRef.current.remove();
@@ -645,6 +681,9 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
     map.on('mouseout', handleMouseLeave);
 
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       map.off('mousemove', handleMouseMove);
       map.off('mouseout', handleMouseLeave);
       canvas.style.cursor = '';
@@ -1191,8 +1230,9 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         },
       });
 
-      // Click facility marker to show popup
+      // Click facility marker to show popup (ignore when picking a point on the map)
       map.on('click', 'facilities-circles', (e: any) => {
+        if (clickActionRef.current !== 'none') return;
         if (!e.features || e.features.length === 0) return;
         const feat = e.features[0];
         const props = feat.properties;
@@ -1215,11 +1255,11 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         popupNode.className = 'facility-popup-card';
         popupNode.innerHTML = `
           <div class="facility-popup-header">
-            <span class="facility-popup-cat-badge">${catEmoji} ${props.category.replace('_', ' ').toUpperCase()}</span>
+            <span class="facility-popup-cat-badge">${catEmoji} ${escapeHtml(String(props.category || '').replace('_', ' ').toUpperCase())}</span>
           </div>
-          <div class="facility-popup-title">${props.name}</div>
-          ${props.address ? `<div class="facility-popup-meta">📍 ${props.address}</div>` : ''}
-          ${props.phone ? `<div class="facility-popup-meta">📞 ${props.phone}</div>` : ''}
+          <div class="facility-popup-title">${escapeHtml(props.name)}</div>
+          ${props.address ? `<div class="facility-popup-meta">📍 ${escapeHtml(props.address)}</div>` : ''}
+          ${props.phone ? `<div class="facility-popup-meta">📞 ${escapeHtml(props.phone)}</div>` : ''}
           ${props.distance_m ? `<div class="facility-popup-dist">${props.distance_m < 1000 ? Math.round(props.distance_m) + ' m away' : (props.distance_m / 1000).toFixed(1) + ' km away'}</div>` : ''}
           <button type="button" class="facility-popup-route-btn" id="popup-route-btn">
             🧭 Route to Facility
@@ -1273,7 +1313,31 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
       let forwardBearing = coordinates.heading || 0;
       const polyCoords = routeResult?.geometry?.coordinates;
       if ((!forwardBearing || isNaN(forwardBearing)) && polyCoords && polyCoords.length > 1) {
-        forwardBearing = calculateBearing(polyCoords[0][0], polyCoords[0][1], polyCoords[1][0], polyCoords[1][1]);
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < polyCoords.length; i++) {
+          const d = Math.hypot(polyCoords[i][0] - coordinates.longitude, polyCoords[i][1] - coordinates.latitude);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        const nextIdx = Math.min(bestIdx + 1, polyCoords.length - 1);
+        if (nextIdx !== bestIdx) {
+          forwardBearing = calculateBearing(
+            polyCoords[bestIdx][0],
+            polyCoords[bestIdx][1],
+            polyCoords[nextIdx][0],
+            polyCoords[nextIdx][1]
+          );
+        } else if (bestIdx > 0) {
+          forwardBearing = calculateBearing(
+            polyCoords[bestIdx - 1][0],
+            polyCoords[bestIdx - 1][1],
+            polyCoords[bestIdx][0],
+            polyCoords[bestIdx][1]
+          );
+        }
       }
 
       map.easeTo({

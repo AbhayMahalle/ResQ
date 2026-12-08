@@ -43,6 +43,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
   const searchWrapperRef = useRef<HTMLDivElement | null>(null);
   const debounceTimerRef = useRef<any>(null);
   const justSelectedRef = useRef<boolean>(false);
+  const searchSeqRef = useRef<number>(0);
 
   // Debounced search when searchQuery changes
   useEffect(() => {
@@ -55,31 +56,34 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
       return;
     }
 
-    if (!searchQuery.trim() || searchQuery.trim().length < 2) {
-      setSuggestions([]);
-      setIsDropdownOpen(false);
-      setIsLoadingSuggestions(false);
+    const trimmed = searchQuery.trim();
+    if (!trimmed || trimmed.length < 2) {
       return;
     }
 
-    setIsLoadingSuggestions(true);
+    const seq = ++searchSeqRef.current;
     debounceTimerRef.current = setTimeout(async () => {
+      setIsLoadingSuggestions(true);
       try {
-        const results = await searchPlaces(searchQuery.trim(), {
+        const results = await searchPlaces(trimmed, {
           network_id: activeNetwork?.id,
           lat: userCoords ? userCoords[1] : undefined,
           lon: userCoords ? userCoords[0] : undefined,
         });
+        if (seq !== searchSeqRef.current) return;
         setSuggestions(results);
         setIsDropdownOpen(true);
         setSelectedIndex(-1);
       } catch (err) {
+        if (seq !== searchSeqRef.current) return;
         console.warn('Autocomplete search failed:', err);
         setSuggestions([]);
       } finally {
-        setIsLoadingSuggestions(false);
+        if (seq === searchSeqRef.current) {
+          setIsLoadingSuggestions(false);
+        }
       }
-    }, 240);
+    }, 220);
 
     return () => {
       if (debounceTimerRef.current) {
@@ -226,7 +230,16 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
                 : 'Search places, emergency facilities...'
             }
             value={searchQuery}
-            onChange={(e) => onSearchQueryChange(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              onSearchQueryChange(val);
+              if (val.trim().length < 2) {
+                searchSeqRef.current++;
+                setSuggestions([]);
+                setIsDropdownOpen(false);
+                setIsLoadingSuggestions(false);
+              }
+            }}
             onFocus={() => {
               if (suggestions.length > 0) setIsDropdownOpen(true);
             }}
@@ -374,12 +387,8 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
                   key={item.id}
                   className={`autocomplete-item ${isSelected ? 'selected' : ''}`}
                   onMouseDown={(e) => {
-                    // Prevent search input from blurring and immediately select place
+                    // Prevent search input from blurring and immediately select place once
                     e.preventDefault();
-                    e.stopPropagation();
-                    handleSelectSuggestion(item);
-                  }}
-                  onClick={(e) => {
                     e.stopPropagation();
                     handleSelectSuggestion(item);
                   }}

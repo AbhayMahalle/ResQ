@@ -128,6 +128,9 @@ export const App: React.FC = () => {
 
   const isMountedRef = useRef<boolean>(true);
   const loadedNetworkIdRef = useRef<string | null>(null);
+  const lastRefreshedScenarioKeyRef = useRef<string | null>(null);
+  const loadedFacilitiesNetRef = useRef<string | null>(null);
+  const routeRequestIdRef = useRef<number>(0);
 
   // Unified count of unique closed roads
   const closedRoadsCount = React.useMemo(() => {
@@ -208,7 +211,6 @@ export const App: React.FC = () => {
         };
         setCoordinates(newCoords);
         setGpsErrorMessage(null);
-        setStartCoords([newCoords.longitude, newCoords.latitude]);
       },
       (err) => {
         console.warn('Geolocation watch error:', err.message);
@@ -266,48 +268,67 @@ export const App: React.FC = () => {
       });
   }, []);
 
-  // 4. Load available road networks from database
-  const loadNetworks = useCallback(async () => {
-    try {
-      const data = await fetchNetworks();
-      setNetworks(data);
-      if (data.length > 0 && !activeNetwork) {
-        setActiveNetwork(data[0]);
-        setStartCoords((prev) => prev || [73.8567, 18.5204]);
-      }
-    } catch (err: any) {
-      console.error('Failed to load road networks:', err);
-    }
-  }, [activeNetwork]);
-
+  // 4. Load available road networks from database (once on mount)
   useEffect(() => {
-    loadNetworks();
-  }, [loadNetworks]);
+    let cancelled = false;
+    fetchNetworks()
+      .then((data) => {
+        if (cancelled || !isMountedRef.current) return;
+        setNetworks(data);
+        if (data.length > 0) {
+          setActiveNetwork((prev) => prev || data[0]);
+          setStartCoords((prev) => prev || [73.8567, 18.5204]);
+        }
+      })
+      .catch((err: any) => {
+        console.error('Failed to load road networks:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  // 5. Load emergency facilities for active network
-  const loadFacilitiesData = useCallback(async (netId: string, filterCat?: string | null) => {
+  // 5. Load all emergency facilities for active network (filtering is done client-side for instant UI)
+  const loadFacilitiesData = useCallback(async (netId: string, force = false) => {
+    if (!force && loadedFacilitiesNetRef.current === netId) {
+      return;
+    }
+    loadedFacilitiesNetRef.current = netId;
     setIsLoadingFacilities(true);
     try {
       const res = await fetchFacilities({
         network_id: netId,
-        category: filterCat || undefined,
         user_lat: coordinates?.latitude,
         user_lon: coordinates?.longitude,
       });
+      if (!isMountedRef.current) return;
       setFacilities(res.facilities || []);
       setFacilitiesGeoJSON(res.geojson || null);
     } catch (err) {
+      loadedFacilitiesNetRef.current = null;
       console.warn('Failed to load facilities:', err);
     } finally {
-      setIsLoadingFacilities(false);
+      if (isMountedRef.current) setIsLoadingFacilities(false);
     }
   }, [coordinates?.latitude, coordinates?.longitude]);
+
+  // Client-side filtered GeoJSON for map markers so category filter pills keep accurate counts and respond in 0ms
+  const filteredFacilitiesGeoJSON = React.useMemo(() => {
+    if (!facilitiesGeoJSON || !selectedCategoryFilter) return facilitiesGeoJSON;
+    return {
+      ...facilitiesGeoJSON,
+      features: (facilitiesGeoJSON.features || []).filter(
+        (f: any) => f?.properties?.category === selectedCategoryFilter
+      ),
+    };
+  }, [facilitiesGeoJSON, selectedCategoryFilter]);
 
   // 6. Refresh scenario data (closures & hazards)
   const refreshScenarioData = useCallback(
     async (netId: string, scenId?: string | null) => {
       try {
         const scens = await fetchScenarios(netId);
+        if (!isMountedRef.current) return;
         setScenarios(scens);
 
         // Retrieve previously active scenario from localStorage for persistent state across browser reloads
@@ -318,6 +339,7 @@ export const App: React.FC = () => {
           ? scens.find((s) => s.id === targetScenId) || scens.find((s) => s.is_active) || scens[0]
           : scens.find((s) => s.is_active) || scens[0];
 
+        lastRefreshedScenarioKeyRef.current = `${netId}:${currentScen?.id || ''}`;
         setActiveScenario(currentScen || null);
 
         if (currentScen) {
@@ -327,43 +349,41 @@ export const App: React.FC = () => {
             fetchHazards(currentScen.id),
             fetchScenarioClosuresGeoJSON(currentScen.id),
           ]);
+          if (!isMountedRef.current) return;
           setClosures(cList);
           setHazards(hList);
           setClosuresGeoJSON(cGeo);
-
-          if (loadedNetworkIdRef.current !== netId) {
-            loadedNetworkIdRef.current = netId;
-            const geoData = await fetchNetworkGeoJSON(netId);
-            setNetworkGeoJSON(geoData);
-          }
         } else {
           setClosures([]);
           setHazards([]);
           setClosuresGeoJSON(null);
-          if (loadedNetworkIdRef.current !== netId) {
-            loadedNetworkIdRef.current = netId;
-            const geoData = await fetchNetworkGeoJSON(netId);
-            setNetworkGeoJSON(geoData);
-          }
         }
 
-        // Also fetch facilities for this network
-        loadFacilitiesData(netId, selectedCategoryFilter);
+        if (loadedNetworkIdRef.current !== netId) {
+          loadedNetworkIdRef.current = netId;
+          const geoData = await fetchNetworkGeoJSON(netId);
+          if (isMountedRef.current) setNetworkGeoJSON(geoData);
+        }
+
+        // Load facilities once per network
+        void loadFacilitiesData(netId);
       } catch (err: any) {
         console.error('Failed to refresh scenario data:', err);
       }
     },
-    [loadFacilitiesData, selectedCategoryFilter]
+    [loadFacilitiesData]
   );
 
   const activeNetworkId = activeNetwork?.id;
   const activeScenarioId = activeScenario?.id;
 
   useEffect(() => {
-    if (activeNetworkId) {
-      refreshScenarioData(activeNetworkId, activeScenarioId);
-    }
-  }, [activeNetworkId, activeScenarioId]);
+    if (!activeNetworkId) return;
+    const key = `${activeNetworkId}:${activeScenarioId || ''}`;
+    if (lastRefreshedScenarioKeyRef.current === key) return;
+    lastRefreshedScenarioKeyRef.current = key;
+    void refreshScenarioData(activeNetworkId, activeScenarioId);
+  }, [activeNetworkId, activeScenarioId, refreshScenarioData]);
 
   // Auto-activate network if user's location is inside or near its bounds
   useEffect(() => {
@@ -435,10 +455,10 @@ export const App: React.FC = () => {
       setStartCoords(start);
     }
 
+    const reqId = ++routeRequestIdRef.current;
     setIsCalculatingRoute(true);
 
     try {
-      console.log('[ResQ] calling calculateRoute API...');
       const res = await calculateRoute({
         network_id: currentNet.id,
         scenario_id: activeScenario?.id,
@@ -447,9 +467,8 @@ export const App: React.FC = () => {
         algorithm,
         optimization,
       });
-      console.log('[ResQ] calculateRoute API returned status:', res?.status, 'distance:', res?.total_distance_m);
 
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== routeRequestIdRef.current) return;
       setRouteResult(res);
 
       // Asynchronously fetch scenario detour comparison without blocking route preview
@@ -463,7 +482,9 @@ export const App: React.FC = () => {
           optimization,
         })
           .then((comp) => {
-            if (isMountedRef.current) setRouteComparison(comp);
+            if (isMountedRef.current && reqId === routeRequestIdRef.current) {
+              setRouteComparison(comp);
+            }
           })
           .catch(() => {});
       } else {
@@ -495,10 +516,12 @@ export const App: React.FC = () => {
       }
     } catch (err: any) {
       console.error('[ResQ] calculateRoute exception:', err);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== routeRequestIdRef.current) return;
       setErrorMessage(err.message || 'Route calculation failed.');
     } finally {
-      if (isMountedRef.current) setIsCalculatingRoute(false);
+      if (isMountedRef.current && reqId === routeRequestIdRef.current) {
+        setIsCalculatingRoute(false);
+      }
     }
   }, [activeNetwork, networks, startCoords, destCoords, coordinates, activeScenario, algorithm, optimization]);
 
@@ -512,11 +535,7 @@ export const App: React.FC = () => {
   // 8. Place Selection Handler (from Autocomplete search bar)
   const handleSelectPlace = useCallback(
     (place: SearchResultItem) => {
-      console.log('[ResQ] handleSelectPlace called with place:', place.name, place.lon, place.lat);
       const targetCoords: [number, number] = [place.lon, place.lat];
-      setDestCoords(targetCoords);
-      setDestinationName(place.name);
-
       const currentNet = activeNetwork || (networks.length > 0 ? networks[0] : null);
       const defaultCenter: [number, number] =
         currentNet?.bbox && currentNet.bbox.length === 4
@@ -528,26 +547,31 @@ export const App: React.FC = () => {
         (coordinates ? [coordinates.longitude, coordinates.latitude] : null) ||
         defaultCenter;
 
-      setStartCoords(effectiveStart);
+      const sameEndpoints =
+        startCoords &&
+        destCoords &&
+        startCoords[0] === effectiveStart[0] &&
+        startCoords[1] === effectiveStart[1] &&
+        destCoords[0] === targetCoords[0] &&
+        destCoords[1] === targetCoords[1];
 
-      // Open sidebar and switch to Navigate panel so user sees route metrics & Start Journey button
+      setStartCoords(effectiveStart);
+      setDestCoords(targetCoords);
+      setDestinationName(place.name);
       setIsSidebarOpen(true);
       setActiveTab('navigate');
 
-      // Instantly compute and preview the route on the map
-      void calculateCurrentRoute(effectiveStart, targetCoords);
+      if (sameEndpoints) {
+        void calculateCurrentRoute(effectiveStart, targetCoords);
+      }
     },
-    [startCoords, coordinates, activeNetwork, networks, calculateCurrentRoute]
+    [startCoords, destCoords, coordinates, activeNetwork, networks, calculateCurrentRoute]
   );
 
   // 9. Route to Emergency Facility Handler
   const handleRouteToFacility = useCallback(
     (facility: { id: string; name: string; category: string; lat: number; lon: number }) => {
-      console.log('[ResQ] handleRouteToFacility called with facility:', facility.name, facility.lon, facility.lat);
       const targetCoords: [number, number] = [facility.lon, facility.lat];
-      setDestCoords(targetCoords);
-      setDestinationName(facility.name);
-
       const currentNet = activeNetwork || (networks.length > 0 ? networks[0] : null);
       const defaultCenter: [number, number] =
         currentNet?.bbox && currentNet.bbox.length === 4
@@ -559,13 +583,25 @@ export const App: React.FC = () => {
         (coordinates ? [coordinates.longitude, coordinates.latitude] : null) ||
         defaultCenter;
 
+      const sameEndpoints =
+        startCoords &&
+        destCoords &&
+        startCoords[0] === effectiveStart[0] &&
+        startCoords[1] === effectiveStart[1] &&
+        destCoords[0] === targetCoords[0] &&
+        destCoords[1] === targetCoords[1];
+
       setStartCoords(effectiveStart);
+      setDestCoords(targetCoords);
+      setDestinationName(facility.name);
+      setIsSidebarOpen(true);
       setActiveTab('navigate');
 
-      // Instantly compute and preview the route on the map
-      void calculateCurrentRoute(effectiveStart, targetCoords);
+      if (sameEndpoints) {
+        void calculateCurrentRoute(effectiveStart, targetCoords);
+      }
     },
-    [startCoords, coordinates, activeNetwork, networks, calculateCurrentRoute]
+    [startCoords, destCoords, coordinates, activeNetwork, networks, calculateCurrentRoute]
   );
 
   // 10. Start / End Navigation Journey
@@ -900,7 +936,7 @@ export const App: React.FC = () => {
         onCenterChange={setMapCenter}
         flyToCommand={flyToCommand}
         mapCommand={mapCommand}
-        facilitiesGeoJSON={facilitiesGeoJSON}
+        facilitiesGeoJSON={filteredFacilitiesGeoJSON}
         onSelectFacility={handleRouteToFacility}
         isNavigating={isNavigating}
         showCoveredRoads={showCoveredRoads}
@@ -959,7 +995,11 @@ export const App: React.FC = () => {
           route={routeResult}
           currentCoords={coordinates}
           destinationName={destinationName}
-          onRecalculateRoute={() => void calculateCurrentRoute()}
+          onRecalculateRoute={() =>
+            void calculateCurrentRoute(
+              coordinates ? [coordinates.longitude, coordinates.latitude] : undefined
+            )
+          }
           onRecenter={handleRecenterNavigation}
           gpsErrorMessage={gpsErrorMessage}
         />
@@ -1017,10 +1057,7 @@ export const App: React.FC = () => {
             isNavigating={isNavigating}
             facilities={facilities}
             selectedCategoryFilter={selectedCategoryFilter}
-            onSelectCategoryFilter={(cat) => {
-              setSelectedCategoryFilter(cat);
-              if (activeNetwork) loadFacilitiesData(activeNetwork.id, cat);
-            }}
+            onSelectCategoryFilter={(cat) => setSelectedCategoryFilter(cat)}
             onRouteToFacility={handleRouteToFacility}
             isLoadingFacilities={isLoadingFacilities}
             appMode={appMode}
